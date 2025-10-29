@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# topmem — Group processes by command and show aggregate resource usage.
+# Works on Linux (procps-ng `ps`).
+#
+# Usage:
+#   ./topmem.sh [-k KEY] [-n N] [-r] [-w SEC]
+# Options:
+#   -k KEY  Sort by: command|procs|cpu|mem|rss|vsz|maxrss   (default: mem)
+#   -n N    Show only top N rows (excluding TOTAL)          (default: all)
+#   -r      Reverse sort (ascending)                        (default: desc)
+#   -w SEC  Refresh every SEC seconds (watch mode)          (default: once)
+
+set -euo pipefail
+
+SORT_KEY="mem"
+LIMIT=""
+REVERSE=""
+WATCH_INTERVAL=""
+
+print_usage() {
+  grep -E '^# ' "$0" | sed 's/^# //'
+}
+
+while getopts ":k:n:rw:h" opt; do
+  case "$opt" in
+  k) SORT_KEY="$OPTARG" ;;
+  n) LIMIT="$OPTARG" ;;
+  r) REVERSE="1" ;;
+  w) WATCH_INTERVAL="$OPTARG" ;;
+  h | *)
+    print_usage
+    exit 0
+    ;;
+  esac
+done
+
+# 1=command 2=procs 3=cpu 4=mem 5=rssKB 6=vszKB 7=maxRssKB
+case "$SORT_KEY" in
+command) SORT_FIELD=1 ;;
+procs) SORT_FIELD=2 ;;
+cpu) SORT_FIELD=3 ;;
+mem) SORT_FIELD=4 ;;
+rss) SORT_FIELD=5 ;;
+vsz) SORT_FIELD=6 ;;
+maxrss) SORT_FIELD=7 ;;
+*)
+  echo "Invalid -k key: $SORT_KEY"
+  exit 1
+  ;;
+esac
+
+run_once() {
+  # Aggregate to TSV rows + a __TOTAL__ row
+  # NOTE: comm (no header), %cpu, %mem, rss (KiB), vsz (KiB)
+  LC_ALL=C ps -e -o comm=,%cpu=,%mem=,rss=,vsz= |
+    awk -v OFS='\t' '
+      {
+        cmd=$1; cpu=$2+0; mem=$3+0; rss=$4+0; vsz=$5+0;
+        procs[cmd]++; scpu[cmd]+=cpu; smem[cmd]+=mem; srss[cmd]+=rss; svsz[cmd]+=vsz;
+        if (rss>mrss[cmd]) mrss[cmd]=rss;
+        Tcpu+=cpu; Tmem+=mem; Trss+=rss; Tvsz+=vsz;
+      }
+      END {
+        for (cmd in procs) {
+          printf "%s\t%d\t%.2f\t%.2f\t%d\t%d\t%d\n",
+                 cmd, procs[cmd], scpu[cmd], smem[cmd], srss[cmd], svsz[cmd], mrss[cmd];
+        }
+        # total marker row kept in-stream; we’ll handle it in the formatter
+        printf "__TOTAL__\t0\t%.2f\t%.2f\t%d\t%d\t0\n", Tcpu, Tmem, Trss, Tvsz;
+      }' |
+    {
+      # Sort numerically on chosen column (except when sorting by command)
+      if [[ "$SORT_FIELD" -eq 1 ]]; then
+        S="sort -t$'\t' -k1,1"
+      else
+        if [[ -n "$REVERSE" ]]; then
+          S="sort -t$'\t' -k${SORT_FIELD},${SORT_FIELD}n"
+        else
+          S="sort -t$'\t' -k${SORT_FIELD},${SORT_FIELD}nr"
+        fi
+      fi
+      eval "$S"
+    } |
+    awk -F'\t' -v LIMIT="${LIMIT:-}" '
+      function human_from_kib(kib,  bytes, i, u) {
+        bytes = kib * 1024.0
+        split("B KB MB GB TB PB", u, " ")
+        i=1
+        while (bytes >= 1024 && i < 6) { bytes/=1024; i++ }
+        return sprintf("%.2f%s", bytes, u[i])
+      }
+      BEGIN {
+        printf "%-24s  %5s  %7s  %7s  %10s  %10s  %10s\n",
+               "COMMAND","PROCS","%CPU","%MEM","RSS(Total)","VSZ(Total)","MAX_RSS"
+        printf "%-24s  %5s  %7s  %7s  %10s  %10s  %10s\n",
+               "------------------------","-----","-------","-------","----------","----------","----------"
+      }
+      {
+        if ($1 == "__TOTAL__") { Tcpu=$3+0; Tmem=$4+0; Trss=$5+0; Tvsz=$6+0; next }
+        rows++
+        if (LIMIT=="" || rows <= LIMIT) {
+          printf "%-24s  %5d  %7.2f  %7.2f  %10s  %10s  %10s\n",
+                 $1, $2, $3, $4, human_from_kib($5), human_from_kib($6), human_from_kib($7)
+        }
+      }
+      END {
+        printf "%-24s  %5s  %7s  %7s  %10s  %10s  %10s\n",
+               "------------------------","-----","-------","-------","----------","----------","----------"
+        printf "%-24s  %5s  %7.2f  %7.2f  %10s  %10s  %10s\n",
+               "TOTAL","-", Tcpu, Tmem, human_from_kib(Trss), human_from_kib(Tvsz), "-"
+      }'
+}
+
+if [[ -n "${WATCH_INTERVAL:-}" ]]; then
+  while :; do
+    clear
+    date
+    echo
+    run_once || true
+    sleep "$WATCH_INTERVAL"
+  done
+else
+  run_once
+fi

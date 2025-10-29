@@ -1,0 +1,10 @@
+#!/bin/bash
+
+# Retrieve IP address
+ip=$(curl -s https://ipinfo.io/ip)
+
+# Retrieve location information based on IP address
+location=$(curl -s "https://ipinfo.io/${ip}/json" | jq -r '.city + ", " + .region + ", " + .country')
+
+echo "You are currently in: $location"
+
